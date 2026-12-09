@@ -6,24 +6,60 @@
     "bootstrap_lookback_days": 7,
     "max_items_per_group": 250,
     "min_faves": 1000,
-    "max_charge_usd_per_run": 3
+    "max_charge_usd_per_run": 3,
+    "baseline_posts_per_account": 20,
+    "baseline_max_accounts_per_run": 60,
+    "baseline_max_charge_usd_per_run": 1.5,
+    "baseline_refresh_days": 7
   },
   "scoring": {
     "min_views": 50000,
     "follower_floor": 100,
     "small_account_flag": 50,
-    "keep_days": 10
+    "keep_days": 10,
+    "baseline_min_posts": 5,
+    "baseline_floor_views": 1000,
+    "baseline_mature_hours": 12,
+    "followers_to_views_guess": 0.03
   },
   "groups": {
-    "NFL": ["NFL"],
-    "NBA": ["NBA"],
-    "College football": ["\"college football\" OR CFB OR CFP"]
+    "NFL": [
+      "NFL"
+    ],
+    "NBA": [
+      "NBA"
+    ],
+    "College football": [
+      "\"college football\" OR CFB OR CFP"
+    ]
   },
   "blocked_words": [
-    "fuck", "shit", "bitch", "b***h", "f***", "porn", "onlyfans",
-    "promo code", "deposit match", "sportsbook", "parlay", "betting", "bet365", "draftkings", "fanduel", "prizepicks"
+    "fuck",
+    "shit",
+    "bitch",
+    "b***h",
+    "f***",
+    "porn",
+    "onlyfans",
+    "promo code",
+    "deposit match",
+    "sportsbook",
+    "parlay",
+    "betting",
+    "bet365",
+    "draftkings",
+    "fanduel",
+    "prizepicks"
   ],
   "blocked_handles": [
-    "underdognba", "underdogfantasy", "prizepicks", "draftkings", "fanduel", "betmgm", "espnbet", "kalshi", "polymarket"
+    "underdognba",
+    "underdogfantasy",
+    "prizepicks",
+    "draftkings",
+    "fanduel",
+    "betmgm",
+    "espnbet",
+    "kalshi",
+    "polymarket"
   ]
 }
