@@ -1,8 +1,8 @@
 # Stat Nation clip outliers
 
 A page that rebuilds every morning, searches X for sports video posts (NFL, NBA, college football),
-and ranks each clip by views divided by the poster's followers. A small account with a huge clip beats
-a big account with a big clip.
+and ranks each clip by its views divided by what that account normally gets (median of its last ~20 clips).
+A clip that beats its own account's normal beats a big account's big clip.
 
 Betting, promo and profane posts are removed. Accounts under 50 followers are flagged "Check this account".
 Each row shows the original source of the clip when X has it, the post link, and a direct video file link.
@@ -22,3 +22,13 @@ About 3 searches a day x up to 250 posts at $0.40 per 1,000 posts, roughly $0.30
 - `config.json` > `groups`: add sports or search words. Each group becomes a filter button.
 - `min_faves` (likes needed for a post to be found) and `min_views` (views needed to be listed).
 - `blocked_words` and `blocked_handles` control what is removed.
+
+
+## How it finds clips and what it costs
+Each morning it searches X for native-video posts that mention a long list of players, teams and league terms
+(the batches under `groups` in config.json, built from `sports_terms`), keeping posts with 1,000+ likes and
+50,000+ views. A clip's score is its views divided by what that account normally gets.
+Add or remove names in config.json to tune it. A keyword-free "discovery" search is also built in
+(`discovery.enabled`), but it is off by default because most viral video on X is not sports.
+
+Typical cost is about $0.30 to $0.40 a day. Hard caps in config.json (`max_charge_usd_per_run`) keep a day under about $0.65.

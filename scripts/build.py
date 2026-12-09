@@ -209,6 +209,7 @@ def normalise(item, group, stats):
     clean = re.sub(r"https?://\S+", "", text).strip()
     src = SOURCE_RE.search(text)
     return {
+        "bio": (author.get("description") or "")[:200],
         "id": str(item["id"]),
         "url": item.get("url") or item.get("twitterUrl") or f"https://x.com/{handle}/status/{item['id']}",
         "owner": author.get("userName") or handle,
@@ -231,6 +232,32 @@ def normalise(item, group, stats):
     }
 
 
+
+def classify_sport(p):
+    """Which of our sports (NFL / NBA / College football) is this clip about? None = drop it."""
+    src = (p.get("source") or "").lower()
+    if src in CONFIG.get("sports_sources", {}):
+        return CONFIG["sports_sources"][src]
+    blob = f" {p.get('text', '')} {p.get('bio', '')} {src} ".lower()
+    for group, terms in CONFIG.get("sports_terms", {}).items():
+        for t in terms:
+            if re.search(r"(?<![a-z0-9])" + re.escape(t) + r"(?![a-z0-9])", blob):
+                return group
+    return None
+
+
+def fetch_discovery(days):
+    cfg, disc = CONFIG["apify"], CONFIG["discovery"]
+    token = get_token()
+    since = (NOW - dt.timedelta(days=days)).strftime("%Y-%m-%d")
+    log(f"Discovery: viral video from any account since {since} (cap {disc['max_items']} posts)")
+    items = _run_actor(token, {
+        "searchTerms": [disc["query"]], "sort": "Top", "start": since, "maxItems": disc["max_items"],
+    }, disc["max_charge_usd_per_run"], "discovery")
+    log(f"Discovery: Apify returned {len(items)} posts")
+    return items
+
+
 # ---------------------------------------------------------------- history + scoring
 def load_history():
     if HISTORY_PATH.exists():
@@ -244,6 +271,21 @@ def merge(history, fresh):
     cutoff = NOW - dt.timedelta(days=SC["keep_days"])
     history["posts"] = {i: p for i, p in history["posts"].items() if parse_ts(p["posted"]) >= cutoff}
     return history
+
+
+def is_broadcast(p):
+    """True when the clip looks like league/network broadcast footage: posted by or sourced from a league,
+    network or team-broadcast account, or credited with a TV icon / network handle in the text."""
+    handles = set(CONFIG.get("broadcast_handles", []))
+    if (p.get("owner") or "").lower() in handles or (p.get("source") or "").lower() in handles:
+        return True
+    if (p.get("followers") or 0) >= SC.get("broadcast_min_followers", 1_000_000):  # big official / media account
+        return True
+    text = p.get("text") or ""
+    if "\U0001F4FA" in text:  # TV emoji credit line, e.g. "📺 @NBAonPrime"
+        return True
+    mentioned = {m.lower() for m in re.findall(r"@([A-Za-z0-9_]{2,20})", text)}
+    return bool(mentioned & handles)
 
 
 def score_posts(history):
@@ -270,6 +312,7 @@ def score_posts(history):
             "speed": round(speed, 1),
             "per_hour": round(p["views"] / age_h),
             "check": p["followers"] < SC["small_account_flag"],
+            "broadcast": is_broadcast(p),
         })
     return out
 
@@ -395,6 +438,19 @@ def main():
             raw = fetch_group(group, queries, days)
             raw_total += len(raw)
             fresh += [p for p in (normalise(i, group, stats) for i in raw) if p]
+    if CONFIG.get("discovery", {}).get("enabled") and not args.from_file:
+        raw = fetch_discovery(min(days, 3))
+        raw_total += len(raw)
+        found = [p for p in (normalise(i, None, stats) for i in raw) if p]
+        stats["not_our_sports"] = 0
+        for p in found:
+            p["group"] = classify_sport(p)
+            if p["group"]:
+                fresh.append(p)
+            else:
+                stats["not_our_sports"] += 1
+        log(f"Discovery: {len(found)} viral clips passed the basic filters, "
+            f"{len(found) - stats['not_our_sports']} are NFL/NBA/college football, {stats['not_our_sports']} are not")
     log(f"Kept {len(fresh)} of {raw_total} posts "
         f"(not a clip: {stats['skipped_type']}, under {SC['min_views']} views: {stats['skipped_views']}, "
         f"betting/promo/profanity removed: {stats['filtered']})")

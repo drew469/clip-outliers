@@ -138,6 +138,7 @@
     <div class="seg" id="win"></div>
     <div class="seg" id="group"></div>
     <div class="seg" id="size"></div>
+    <div class="seg" id="foot"></div>
     <label class="sort">Rank by
       <select id="sort"></select>
     </label>
@@ -152,9 +153,10 @@
 <script>
 const DATA = /*__DATA__*/null;
 
-const state = { win: 72, group: "All", size: "all", sort: "score", limit: 25 };
+const state = { win: 72, group: "All", size: "all", foot: "fresh", sort: "score", limit: 25 };
 const WINDOWS = [[24, "24 hours"], [72, "72 hours"], [168, "7 days"]];
 const SIZES = [["all", "Any account"], ["10000", "Under 10K"], ["100000", "Under 100K"], ["1000000", "Under 1M"]];
+const FOOTS = [["fresh", "Not broadcast"], ["all", "Everything"], ["broadcast", "Broadcast only"]];
 const SORTS = [["score", "Biggest outlier"], ["views", "Most views"], ["speed", "Fastest vs their normal"], ["per_hour", "Most views/hour"], ["likes", "Most likes"], ["posted", "Newest"]];
 const now = new Date(DATA.generated);
 const $ = (id) => document.getElementById(id);
@@ -171,7 +173,8 @@ const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<
 function matches(p) {
   return (now - new Date(p.posted)) / 36e5 <= state.win
     && (state.group === "All" || p.group === state.group)
-    && (state.size === "all" || p.followers < Number(state.size));
+    && (state.size === "all" || p.followers < Number(state.size))
+    && (state.foot === "all" || (state.foot === "broadcast") === !!p.broadcast);
 }
 function sorted(list) {
   const key = state.sort;
@@ -195,6 +198,7 @@ function render() {
   const winLabel = WINDOWS.find(([h]) => h === state.win)[1];
   seg($("win"), WINDOWS, state.win, (v) => { state.win = Number(v); state.limit = 25; render(); });
   seg($("group"), [["All", "All sports"], ...DATA.groups.map((g) => [g, g])], state.group, (v) => { state.group = v; state.limit = 25; render(); });
+  seg($("foot"), FOOTS, state.foot, (v) => { state.foot = v; state.limit = 25; render(); });
   seg($("size"), SIZES, state.size, (v) => { state.size = v; state.limit = 25; render(); });
   $("sort").innerHTML = SORTS.map(([v, l]) => `<option value="${v}" ${v === state.sort ? "selected" : ""}>${l}</option>`).join("");
 
@@ -225,6 +229,7 @@ function render() {
       <div>
         <div class="meta"><span class="handle">@${esc(p.owner)}</span>
           ${p.check ? `<span class="flag">Check this account</span>` : ""}
+          ${p.broadcast ? `<span class="tag">Broadcast footage</span>` : ""}
           ${p.source && p.source.toLowerCase() !== p.owner.toLowerCase() ? `<span class="tag">Original: @${esc(p.source)}${p.source_followers != null ? " (" + fmt(p.source_followers) + ")" : ""}</span>` : ""}
           <span>${esc(p.group)}</span><span>${ageOf(p.posted)}</span></div>
         <p class="cap">${esc(p.text) || "No caption"}</p>
@@ -244,7 +249,7 @@ function init() {
   if (DATA.sample) $("sample").innerHTML = `<div class="sample-note">Preview with made-up numbers. Real clips appear after the first scheduled run.</div>`;
   $("sort").onchange = (e) => { state.sort = e.target.value; render(); };
   $("foot").innerHTML = `
-    <p>Each clip is scored as its views divided by what that account normally gets (the median views of its last ~20 clips), so a clip that beats its own account&#39;s normal ranks above a big account&#39;s big clip. Pace compares views so far with what a normal clip from that account has by the same age. &quot;est.&quot; means we could not find enough past clips and used a rough guess from followers. Only native-video posts with at least ${fmt(DATA.min_views)} views are listed, and betting, promo and profane posts are removed${DATA.filtered ? ` (${DATA.filtered} removed on the last run)` : ""}.</p>
+    <p>Each clip is scored as its views divided by what that account normally gets (the median views of its last ~20 clips), so a clip that beats its own account&#39;s normal ranks above a big account&#39;s big clip. Clips tagged Broadcast come from a league, network or team-broadcast account (or credit one); the page hides them by default, and the Footage buttons bring them back. Pace compares views so far with what a normal clip from that account has by the same age. &quot;est.&quot; means we could not find enough past clips and used a rough guess from followers. Only native-video posts with at least ${fmt(DATA.min_views)} views are listed, and betting, promo and profane posts are removed${DATA.filtered ? ` (${DATA.filtered} removed on the last run)` : ""}.</p>
     <p>"Check this account" means the poster has under 50 followers, which can be a throwaway or a bot. Many small accounts repost broadcast clips, so look at the source before posting, and check the rights to the clip.</p>`;
   render();
 }
