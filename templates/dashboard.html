@@ -155,7 +155,7 @@ const DATA = /*__DATA__*/null;
 const state = { win: 72, group: "All", size: "all", sort: "score", limit: 25 };
 const WINDOWS = [[24, "24 hours"], [72, "72 hours"], [168, "7 days"]];
 const SIZES = [["all", "Any account"], ["10000", "Under 10K"], ["100000", "Under 100K"], ["1000000", "Under 1M"]];
-const SORTS = [["score", "Biggest outlier"], ["views", "Most views"], ["per_hour", "Fastest (views/hour)"], ["likes", "Most likes"], ["posted", "Newest"]];
+const SORTS = [["score", "Biggest outlier"], ["views", "Most views"], ["speed", "Fastest vs their normal"], ["per_hour", "Most views/hour"], ["likes", "Most likes"], ["posted", "Newest"]];
 const now = new Date(DATA.generated);
 const $ = (id) => document.getElementById(id);
 
@@ -188,7 +188,7 @@ function thumb(p) {
 }
 function scoreCell(p) {
   return `<div class="score ${p.score >= 10 ? "hot" : ""}"><div class="x">${fmtX(p.score)}×</div>
-    <div class="vs">views vs ${fmt(p.followers)} followers</div></div>`;
+    <div class="vs">vs ${p.basis === "est" ? "~" : ""}${fmt(p.baseline)} normal${p.basis === "est" ? " (est.)" : ""}</div></div>`;
 }
 
 function render() {
@@ -205,7 +205,7 @@ function render() {
       <div class="mult">${fmtX(top.score)}<small>×</small></div>
       <div>
         <p class="what">Biggest outlier in the last ${winLabel}</p>
-        <p class="why">@${esc(top.owner)} has ${fmt(top.followers)} followers and this clip has ${fmt(top.views)} views, posted ${ageOf(top.posted)}.</p>
+        <p class="why">@${esc(top.owner)} (${fmt(top.followers)} followers) normally gets about ${fmt(top.baseline)} views. This clip has ${fmt(top.views)}, posted ${ageOf(top.posted)}.</p>
         <p class="cap">${esc(top.text) || "No caption"}</p>
       </div>
       ${thumb(top)}
@@ -228,7 +228,7 @@ function render() {
           ${p.source && p.source.toLowerCase() !== p.owner.toLowerCase() ? `<span class="tag">Original: @${esc(p.source)}${p.source_followers != null ? " (" + fmt(p.source_followers) + ")" : ""}</span>` : ""}
           <span>${esc(p.group)}</span><span>${ageOf(p.posted)}</span></div>
         <p class="cap">${esc(p.text) || "No caption"}</p>
-        <div class="stats"><span><b>${fmt(p.views)}</b> views</span><span><b>${fmt(p.likes)}</b> likes</span><span><b>${fmt(p.reposts)}</b> reposts</span><span><b>${fmt(p.per_hour)}</b> views/hr</span></div>
+        <div class="stats"><span><b>${fmt(p.views)}</b> views</span><span><b>${fmt(p.likes)}</b> likes</span><span><b>${fmt(p.reposts)}</b> reposts</span><span><b>${fmt(p.per_hour)}</b> views/hr</span><span><b>${fmtX(p.speed)}×</b> pace</span></div>
         <div class="links"><a href="${esc(p.url)}" target="_blank" rel="noopener">Open on X</a>${p.source_url ? `<a href="${esc(p.source_url)}" target="_blank" rel="noopener">Original post</a>` : ""}${p.video ? `<a href="${esc(p.video)}" target="_blank" rel="noopener">Video file</a>` : ""}</div>
       </div>
       ${scoreCell(p)}
@@ -244,7 +244,7 @@ function init() {
   if (DATA.sample) $("sample").innerHTML = `<div class="sample-note">Preview with made-up numbers. Real clips appear after the first scheduled run.</div>`;
   $("sort").onchange = (e) => { state.sort = e.target.value; render(); };
   $("foot").innerHTML = `
-    <p>Each clip is scored as its views divided by the poster's followers, so a small account with a big clip beats a big account with a big clip. Only native-video posts with at least ${fmt(DATA.min_views)} views are listed, and betting, promo and profane posts are removed${DATA.filtered ? ` (${DATA.filtered} removed on the last run)` : ""}.</p>
+    <p>Each clip is scored as its views divided by what that account normally gets (the median views of its last ~20 clips), so a clip that beats its own account&#39;s normal ranks above a big account&#39;s big clip. Pace compares views so far with what a normal clip from that account has by the same age. &quot;est.&quot; means we could not find enough past clips and used a rough guess from followers. Only native-video posts with at least ${fmt(DATA.min_views)} views are listed, and betting, promo and profane posts are removed${DATA.filtered ? ` (${DATA.filtered} removed on the last run)` : ""}.</p>
     <p>"Check this account" means the poster has under 50 followers, which can be a throwaway or a bot. Many small accounts repost broadcast clips, so look at the source before posting, and check the rights to the clip.</p>`;
   render();
 }
