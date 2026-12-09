@@ -1,0 +1,29 @@
+{
+  "dashboard_title": "Stat Nation clip outliers",
+  "apify": {
+    "actor": "apidojo~tweet-scraper",
+    "daily_lookback_days": 2,
+    "bootstrap_lookback_days": 7,
+    "max_items_per_group": 250,
+    "min_faves": 1000,
+    "max_charge_usd_per_run": 3
+  },
+  "scoring": {
+    "min_views": 50000,
+    "follower_floor": 100,
+    "small_account_flag": 50,
+    "keep_days": 10
+  },
+  "groups": {
+    "NFL": ["NFL"],
+    "NBA": ["NBA"],
+    "College football": ["\"college football\" OR CFB OR CFP"]
+  },
+  "blocked_words": [
+    "fuck", "shit", "bitch", "b***h", "f***", "porn", "onlyfans",
+    "promo code", "deposit match", "sportsbook", "parlay", "betting", "bet365", "draftkings", "fanduel", "prizepicks"
+  ],
+  "blocked_handles": [
+    "underdognba", "underdogfantasy", "prizepicks", "draftkings", "fanduel", "betmgm", "espnbet", "kalshi", "polymarket"
+  ]
+}

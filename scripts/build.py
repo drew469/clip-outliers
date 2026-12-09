@@ -1,0 +1,337 @@
+"""
+Daily sports-clip outlier board for Stat Nation (X / Twitter).
+
+  python scripts/build.py                  # live run (needs APIFY_TOKEN env var)
+  python scripts/build.py --bootstrap      # first run: pull 7 days
+  python scripts/build.py --sample         # fake data, no API calls, for previewing the design
+  python scripts/build.py --from-file x.json --group NBA   # rebuild from a saved scrape (testing)
+
+Pipeline: Apify X scrape (one run per sport) -> keep native-video posts -> drop betting/promo/profanity
+-> score = views / poster's followers -> merge into data/history.json -> cache thumbnails -> docs/index.html.
+A small account with a huge clip scores far higher than a big account with a big clip.
+"""
+import argparse
+import datetime as dt
+import io
+import json
+import os
+import pathlib
+import random
+import re
+import sys
+import time
+import urllib.request
+from email.utils import parsedate_to_datetime
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CONFIG = json.loads((ROOT / "config.json").read_text())
+HISTORY_PATH = ROOT / "data" / "history.json"
+DOCS = ROOT / "docs"
+THUMBS = DOCS / "thumbs"
+TEMPLATE = ROOT / "templates" / "dashboard.html"
+APIFY = "https://api.apify.com/v2"
+NOW = dt.datetime.now(dt.timezone.utc)
+SC = CONFIG["scoring"]
+
+
+def log(msg):
+    print(f"[build] {msg}", flush=True)
+
+
+def parse_ts(value):
+    if not value:
+        return None
+    try:
+        return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return parsedate_to_datetime(value)  # X format: "Wed Dec 09 15:31:14 +0000 2026"
+
+
+# ---------------------------------------------------------------- Apify
+def apify_request(method, path, token, body=None, params=None):
+    url = f"{APIFY}{path}"
+    if params:
+        url += "?" + "&".join(f"{k}={v}" for k, v in params.items())
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Authorization", f"Bearer {token}")
+    if data:
+        req.add_header("Content-Type", "application/json")
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        return json.loads(resp.read())
+
+
+def get_token():
+    token = os.environ.get("APIFY_TOKEN")
+    if not token:
+        sys.exit("APIFY_TOKEN is not set. Add it as a GitHub repository secret (see README).")
+    return token
+
+
+def fetch_group(group, queries, lookback_days):
+    token = get_token()
+    cfg = CONFIG["apify"]
+    since = (NOW - dt.timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+    run_input = {
+        "searchTerms": queries,
+        "onlyVideo": True,
+        "minimumFavorites": cfg["min_faves"],
+        "start": since,
+        "sort": "Top",
+        "tweetLanguage": "en",
+        "maxItems": cfg["max_items_per_group"],
+    }
+    params = {"maxTotalChargeUsd": cfg["max_charge_usd_per_run"]}
+    log(f"{group}: starting Apify run (posts since {since})")
+    run = apify_request("POST", f"/acts/{cfg['actor']}/runs", token, run_input, params)["data"]
+    while run["status"] in ("READY", "RUNNING"):
+        time.sleep(10)
+        run = apify_request("GET", f"/actor-runs/{run['id']}", token, params={"waitForFinish": 60})["data"]
+    if run["status"] != "SUCCEEDED":
+        log(f"{group}: Apify run ended with status {run['status']}, skipping this group today")
+        return []
+    items = apify_request(
+        "GET", f"/datasets/{run['defaultDatasetId']}/items", token, params={"clean": "true", "format": "json"}
+    )
+    log(f"{group}: Apify returned {len(items)} posts")
+    return items
+
+
+# ---------------------------------------------------------------- normalise
+SOURCE_RE = re.compile(r"(?:\bvia|h/t|credit|source|📺)\s*:?\s*@?([A-Za-z0-9_]{2,20})", re.I)
+
+
+def pick_video(item):
+    media = (item.get("extendedEntities") or {}).get("media") or []
+    for m in media:
+        if m.get("type") in ("video", "animated_gif"):
+            info = m.get("video_info") or {}
+            mp4 = [v for v in info.get("variants", []) if v.get("content_type") == "video/mp4"]
+            mp4.sort(key=lambda v: v.get("bitrate", 0))
+            ok = [v for v in mp4 if v.get("bitrate", 0) <= 2_500_000] or mp4
+            src = ((m.get("additional_media_info") or {}).get("source_user") or {}).get("user_results", {}).get("result") or {}
+            sname = (src.get("core") or {}).get("screen_name")
+            return {
+                "source_user": sname,
+                "source_url": (f"https://x.com/{sname}/status/{m['source_status_id_str']}"
+                               if sname and m.get("source_status_id_str") else None),
+                "source_followers": (src.get("legacy") or {}).get("followers_count"),
+                "video": ok[-1]["url"] if ok else None,
+                "thumb_url": m.get("media_url_https"),
+                "duration": round(info["duration_millis"] / 1000) if info.get("duration_millis") else None,
+            }
+    return None
+
+
+def normalise(item, group, stats):
+    if not item.get("id") or item.get("isRetweet") or item.get("isReply"):
+        stats["skipped_type"] += 1
+        return None
+    vid = pick_video(item)
+    if not vid:
+        stats["skipped_type"] += 1
+        return None
+    author = item.get("author") or {}
+    handle = (author.get("userName") or "").lower()
+    text = (item.get("fullText") or item.get("text") or "").strip()
+    low = text.lower()
+    if handle in CONFIG["blocked_handles"] or any(w in low for w in CONFIG["blocked_words"]):
+        stats["filtered"] += 1
+        return None
+    views = item.get("viewCount") or 0
+    followers = author.get("followers") or 0
+    if views < SC["min_views"]:
+        stats["skipped_views"] += 1
+        return None
+    clean = re.sub(r"https?://\S+", "", text).strip()
+    src = SOURCE_RE.search(text)
+    return {
+        "id": str(item["id"]),
+        "url": item.get("url") or item.get("twitterUrl") or f"https://x.com/{handle}/status/{item['id']}",
+        "owner": author.get("userName") or handle,
+        "group": group,
+        "posted": parse_ts(item.get("createdAt")).isoformat(),
+        "views": views,
+        "likes": item.get("likeCount") or 0,
+        "reposts": item.get("retweetCount") or 0,
+        "replies": item.get("replyCount") or 0,
+        "followers": followers,
+        "verified": bool(author.get("isBlueVerified") or author.get("isVerified")),
+        "text": clean[:300],
+        "source": vid["source_user"] or (src.group(1) if src else None),
+        "source_url": vid["source_url"],
+        "source_followers": vid["source_followers"],
+        "video": vid["video"],
+        "duration": vid["duration"],
+        "image": vid["thumb_url"],
+        "last_seen": NOW.isoformat(),
+    }
+
+
+# ---------------------------------------------------------------- history + scoring
+def load_history():
+    if HISTORY_PATH.exists():
+        return json.loads(HISTORY_PATH.read_text())
+    return {"posts": {}, "runs": []}
+
+
+def merge(history, fresh):
+    for p in fresh:
+        history["posts"][p["id"]] = {**history["posts"].get(p["id"], {}), **p}
+    cutoff = NOW - dt.timedelta(days=SC["keep_days"])
+    history["posts"] = {i: p for i, p in history["posts"].items() if parse_ts(p["posted"]) >= cutoff}
+    return history
+
+
+def score_posts(history):
+    out = []
+    start = NOW - dt.timedelta(days=7)
+    for p in history["posts"].values():
+        posted = parse_ts(p["posted"])
+        if posted < start:
+            continue
+        age_h = max((NOW - posted).total_seconds() / 3600, 0.5)
+        score = p["views"] / max(p["followers"], SC["follower_floor"])
+        out.append({
+            **p,
+            "score": round(score, 1),
+            "per_hour": round(p["views"] / age_h),
+            "check": p["followers"] < SC["small_account_flag"],
+        })
+    return out
+
+
+# ---------------------------------------------------------------- thumbnails
+def _download_thumb(url, target):
+    from PIL import Image
+
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = resp.read()
+    img = Image.open(io.BytesIO(data)).convert("RGB")
+    img.thumbnail((360, 640))
+    img.save(target, "JPEG", quality=78, optimize=True)
+
+
+def cache_thumbnails(posts, budget_seconds=240, workers=16):
+    from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+
+    THUMBS.mkdir(parents=True, exist_ok=True)
+    keep = {f"{p['id']}.jpg" for p in posts}
+    todo = [p for p in sorted(posts, key=lambda p: p["score"], reverse=True)
+            if p.get("image") and not (THUMBS / f"{p['id']}.jpg").exists()]
+    log(f"Downloading {len(todo)} thumbnails ({len(posts) - len(todo)} already cached)")
+    started, done, failed = time.time(), 0, 0
+    pool = ThreadPoolExecutor(max_workers=workers)
+    pending = {pool.submit(_download_thumb, p["image"], THUMBS / f"{p['id']}.jpg"): p for p in todo}
+    while pending:
+        remaining = budget_seconds - (time.time() - started)
+        if remaining <= 0:
+            log(f"Thumbnail time budget reached, {len(pending)} left for tomorrow")
+            break
+        finished, _ = wait(pending, timeout=min(remaining, 30), return_when=FIRST_COMPLETED)
+        for f in finished:
+            pending.pop(f)
+            failed += bool(f.exception())
+            done += not f.exception()
+    pool.shutdown(wait=False, cancel_futures=True)
+    log(f"Thumbnails finished: {done} saved, {failed} failed")
+    for p in posts:
+        target = THUMBS / f"{p['id']}.jpg"
+        p["thumb"] = f"thumbs/{target.name}" if target.exists() else None
+        p.pop("image", None)
+    for f in THUMBS.glob("*.jpg"):
+        if f.name not in keep:
+            f.unlink()
+
+
+# ---------------------------------------------------------------- sample data
+def sample_posts():
+    rng = random.Random(11)
+    caps = ["Wemby with the poster slam", "TJ Watt falls off mid-sack", "Iconic walk-off in the CFP",
+            "Worst throw you'll see this year", "Coach was locked in", "Mic'd up moment nobody saw",
+            "Kickoff return that shouldn't happen", "Bench celebration goes viral"]
+    groups = list(CONFIG["groups"])
+    posts = []
+    for i in range(70):
+        followers = rng.choice([6, 111, 900, 3400, 9800, 28000, 90000, 400000, 3_000_000])
+        views = int(rng.randint(60_000, 900_000) * (1 + (followers > 1e6) * 3))
+        posts.append({
+            "id": f"S{i}", "url": "https://x.com/", "owner": f"sample_{i}", "group": rng.choice(groups),
+            "posted": (NOW - dt.timedelta(hours=rng.uniform(1, 160))).isoformat(),
+            "views": views, "likes": int(views * rng.uniform(0.008, 0.04)), "reposts": int(views * 0.002),
+            "replies": 30, "followers": followers, "verified": False, "text": rng.choice(caps),
+            "source": rng.choice([None, "NBA", "NBCSports"]), "video": None, "duration": rng.randint(6, 40),
+            "image": None, "last_seen": NOW.isoformat(),
+        })
+    return posts
+
+
+# ---------------------------------------------------------------- render
+def render(posts, info):
+    payload = {
+        "title": CONFIG["dashboard_title"],
+        "generated": NOW.isoformat(),
+        "sample": info.get("sample", False),
+        "groups": list(CONFIG["groups"].keys()),
+        "min_views": SC["min_views"],
+        "filtered": info.get("filtered", 0),
+        "posts": posts,
+    }
+    html = TEMPLATE.read_text().replace("/*__DATA__*/null", json.dumps(payload, separators=(",", ":")))
+    DOCS.mkdir(exist_ok=True)
+    (DOCS / "index.html").write_text(html)
+    (DOCS / ".nojekyll").write_text("")
+    log(f"Wrote docs/index.html with {len(posts)} clips from the last 7 days")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bootstrap", action="store_true")
+    ap.add_argument("--sample", action="store_true")
+    ap.add_argument("--from-file", default="", help="JSON list of scraped posts (testing)")
+    ap.add_argument("--group", default="NBA", help="group label to use with --from-file")
+    args = ap.parse_args()
+
+    if args.sample:
+        history = {"posts": {p["id"]: p for p in sample_posts()}, "runs": []}
+        scored = score_posts(history)
+        for p in scored:
+            p["thumb"] = None
+            p.pop("image", None)
+        render(scored, {"sample": True})
+        return
+
+    stats = {"skipped_type": 0, "skipped_views": 0, "filtered": 0}
+    first = args.bootstrap or not HISTORY_PATH.exists()
+    days = CONFIG["apify"]["bootstrap_lookback_days"] if first else CONFIG["apify"]["daily_lookback_days"]
+    fresh, raw_total = [], 0
+    if args.from_file:
+        raw = json.loads(pathlib.Path(args.from_file).read_text())
+        raw_total = len(raw)
+        fresh = [p for p in (normalise(i, args.group, stats) for i in raw) if p]
+    else:
+        for group, queries in CONFIG["groups"].items():
+            raw = fetch_group(group, queries, days)
+            raw_total += len(raw)
+            fresh += [p for p in (normalise(i, group, stats) for i in raw) if p]
+    log(f"Kept {len(fresh)} of {raw_total} posts "
+        f"(not a clip: {stats['skipped_type']}, under {SC['min_views']} views: {stats['skipped_views']}, "
+        f"betting/promo/profanity removed: {stats['filtered']})")
+
+    history = merge(load_history(), fresh)
+    history["runs"] = (history.get("runs", []) + [{
+        "at": NOW.isoformat(), "lookback_days": days, "raw_items": raw_total, "kept": len(fresh), **stats,
+    }])[-60:]
+    HISTORY_PATH.parent.mkdir(exist_ok=True)
+    HISTORY_PATH.write_text(json.dumps(history, indent=1))
+
+    scored = score_posts(history)
+    cache_thumbnails(scored)
+    render(scored, {"filtered": stats["filtered"]})
+
+
+if __name__ == "__main__":
+    main()
+    sys.stdout.flush()
+    os._exit(0)
