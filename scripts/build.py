@@ -7,8 +7,9 @@ Daily sports-clip outlier board for Stat Nation (X / Twitter).
   python scripts/build.py --from-file x.json --group NBA   # rebuild from a saved scrape (testing)
 
 Pipeline: Apify X scrape (one run per sport) -> keep native-video posts -> drop betting/promo/profanity
--> score = views / poster's followers -> merge into data/history.json -> cache thumbnails -> docs/index.html.
-A small account with a huge clip scores far higher than a big account with a big clip.
+-> look up each poster's normal views (median of their last ~20 clips)
+-> score = views / that normal -> merge into data/history.json -> cache thumbnails -> docs/index.html.
+A clip that beats its own account's normal by 50x scores far higher than a big account's big clip.
 """
 import argparse
 import datetime as dt
@@ -95,6 +96,68 @@ def fetch_group(group, queries, lookback_days):
     )
     log(f"{group}: Apify returned {len(items)} posts")
     return items
+
+
+
+def _run_actor(token, run_input, max_charge, label):
+    cfg = CONFIG["apify"]
+    run = apify_request("POST", f"/acts/{cfg['actor']}/runs", token, run_input,
+                        {"maxTotalChargeUsd": max_charge})["data"]
+    while run["status"] in ("READY", "RUNNING"):
+        time.sleep(10)
+        run = apify_request("GET", f"/actor-runs/{run['id']}", token, params={"waitForFinish": 60})["data"]
+    if run["status"] != "SUCCEEDED":
+        log(f"{label}: Apify run ended with status {run['status']}")
+        return []
+    return apify_request("GET", f"/datasets/{run['defaultDatasetId']}/items", token,
+                         params={"clean": "true", "format": "json"})
+
+
+def fetch_baselines(history, handles):
+    """Each handle's recent video posts -> median views. Cached in history['baselines'] for a week."""
+    cfg = CONFIG["apify"]
+    store = history.setdefault("baselines", {})
+    stale = NOW - dt.timedelta(days=cfg["baseline_refresh_days"])
+    need = [h for h in handles
+            if h.lower() not in store or parse_ts(store[h.lower()]["at"]) < stale][: cfg["baseline_max_accounts_per_run"]]
+    if not need:
+        log("Baselines: all accounts already cached")
+        return
+    token = get_token()
+    per = cfg["baseline_posts_per_account"]
+    log(f"Baselines: looking up {len(need)} accounts ({per} recent clips each)")
+    items = _run_actor(token, {
+        "searchTerms": [f"from:{h}" for h in need],
+        "onlyVideo": True,
+        "sort": "Latest",
+        "maxItems": per * len(need),
+    }, cfg["baseline_max_charge_usd_per_run"], "baselines")
+    by = {}
+    for it in items:
+        h = ((it.get("author") or {}).get("userName") or "").lower()
+        if h and not it.get("isRetweet") and not it.get("isReply") and pick_video(it):
+            by.setdefault(h, []).append({"id": str(it.get("id")), "views": it.get("viewCount") or 0,
+                                         "at": parse_ts(it.get("createdAt"))})
+    got = 0
+    for h in need:
+        store[h.lower()] = {"at": NOW.isoformat(), "posts": [
+            {"id": x["id"], "views": x["views"], "posted": x["at"].isoformat()} for x in by.get(h.lower(), [])
+        ]}
+        got += bool(by.get(h.lower()))
+    log(f"Baselines: got recent clips for {got} of {len(need)} accounts")
+
+
+def baseline_for(history, post):
+    """Median views of the account's other clips (ignoring very fresh ones). None if too few."""
+    rec = (history.get("baselines") or {}).get(post["owner"].lower())
+    if not rec:
+        return None
+    mature = NOW - dt.timedelta(hours=SC["baseline_mature_hours"])
+    views = sorted(x["views"] for x in rec["posts"] if x["id"] != post["id"] and parse_ts(x["posted"]) <= mature)
+    if len(views) < SC["baseline_min_posts"]:
+        return None
+    mid = len(views) // 2
+    return views[mid] if len(views) % 2 else (views[mid - 1] + views[mid]) / 2
 
 
 # ---------------------------------------------------------------- normalise
@@ -191,10 +254,20 @@ def score_posts(history):
         if posted < start:
             continue
         age_h = max((NOW - posted).total_seconds() / 3600, 0.5)
-        score = p["views"] / max(p["followers"], SC["follower_floor"])
+        base = baseline_for(history, p)
+        basis = "own"
+        if base is None:  # not enough history for this account: rough guess from followers, labelled "est."
+            base, basis = p["followers"] * SC["followers_to_views_guess"], "est"
+        base = max(base, SC["baseline_floor_views"])
+        score = p["views"] / base
+        # speed: views so far vs the views a normal post has collected by the same age (normal day-one = the median)
+        speed = (p["views"] / min(age_h, 24)) / (base / 24)
         out.append({
             **p,
+            "baseline": round(base),
+            "basis": basis,
             "score": round(score, 1),
+            "speed": round(speed, 1),
             "per_hour": round(p["views"] / age_h),
             "check": p["followers"] < SC["small_account_flag"],
         })
@@ -294,7 +367,14 @@ def main():
     args = ap.parse_args()
 
     if args.sample:
-        history = {"posts": {p["id"]: p for p in sample_posts()}, "runs": []}
+        posts = sample_posts()
+        history = {"posts": {p["id"]: p for p in posts}, "runs": [], "baselines": {}}
+        rng = random.Random(5)
+        for p in posts:
+            typ = max(2000, int(p["followers"] * rng.uniform(0.2, 3)))
+            history["baselines"][p["owner"].lower()] = {"at": NOW.isoformat(), "posts": [
+                {"id": f"b{p['id']}_{k}", "views": int(typ * rng.uniform(0.3, 2.2)),
+                 "posted": (NOW - dt.timedelta(days=2 + k)).isoformat()} for k in range(12)]}
         scored = score_posts(history)
         for p in scored:
             p["thumb"] = None
@@ -320,6 +400,14 @@ def main():
         f"betting/promo/profanity removed: {stats['filtered']})")
 
     history = merge(load_history(), fresh)
+    if not args.from_file:
+        window = NOW - dt.timedelta(days=7)
+        cands = sorted((p for p in history["posts"].values() if parse_ts(p["posted"]) >= window),
+                       key=lambda p: p["views"], reverse=True)
+        handles = list(dict.fromkeys(p["owner"] for p in cands))
+        fetch_baselines(history, handles)
+        keep = {p["owner"].lower() for p in history["posts"].values()}
+        history["baselines"] = {h: v for h, v in history.get("baselines", {}).items() if h in keep}
     history["runs"] = (history.get("runs", []) + [{
         "at": NOW.isoformat(), "lookback_days": days, "raw_items": raw_total, "kept": len(fresh), **stats,
     }])[-60:]
